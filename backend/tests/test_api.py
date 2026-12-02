@@ -193,13 +193,19 @@ def test_roadmap_features_end_to_end(client: TestClient, auth_headers: dict):
     assert notif.status_code == 200
     assert notif.json()["status"] == "sent"
 
-    # Fridge door camera simulator auto-detect & sync
-    fridge_ev = client.post("/api/v1/pantry/fridge-door-event", json={"scenario": "restock"}, headers=auth_headers)
+    # Fridge door camera simulator auto-detect & sync (restock + consume)
+    fridge_ev = client.post("/api/v1/pantry/fridge-door-event", json={"scenario": "restock", "action": "restock"}, headers=auth_headers)
     assert fridge_ev.status_code == 200
     assert fridge_ev.json()["total_pantry_count"] >= 3
+    assert len(fridge_ev.json()["detections"]) >= 3
+
+    consume_ev = client.post("/api/v1/pantry/fridge-door-event", json={"scenario": "restock", "action": "consume"}, headers=auth_headers)
+    assert consume_ev.status_code == 200
+    assert len(consume_ev.json()["consumed_items"]) >= 1
 
     # Garbage bin camera simulator waste logging & pantry deduction
     waste_ev = client.post("/api/v1/pantry/garbage-camera-event", json={"scenario": "garbage_waste"}, headers=auth_headers)
     assert waste_ev.status_code == 200
     assert waste_ev.json()["total_wasted_items"] >= 3
     assert waste_ev.json()["total_value_lost"] > 0
+    assert "prevention_tip" in waste_ev.json()
