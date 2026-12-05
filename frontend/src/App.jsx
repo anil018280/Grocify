@@ -159,6 +159,7 @@ export default function App() {
   const [showFridgeSim, setShowFridgeSim] = useState(false);
   const [fridgeDoorOpen, setFridgeDoorOpen] = useState(false);
   const [fridgeSnapshot, setFridgeSnapshot] = useState("produce");
+  const [fridgeAction, setFridgeAction] = useState("restock");
   const [customFridgeFrame, setCustomFridgeFrame] = useState("");
   const [fridgeEventLog, setFridgeEventLog] = useState([]);
   const fridgeFileInputRef = useRef(null);
@@ -368,6 +369,7 @@ export default function App() {
     mutationFn: (payload) => apiRequest("/pantry/fridge-door-event", { method: "POST", body: payload, token }),
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["pantry"] });
+      queryClient.invalidateQueries({ queryKey: ["cart"] });
       queryClient.invalidateQueries({ queryKey: ["recommendations"] });
       setFridgeEventLog((current) => [data, ...current].slice(0, 5));
     },
@@ -380,6 +382,11 @@ export default function App() {
       queryClient.invalidateQueries({ queryKey: ["recommendations"] });
       queryClient.invalidateQueries({ queryKey: ["waste-log"] });
     },
+  });
+
+  const clearWasteLogMutation = useMutation({
+    mutationFn: () => apiRequest("/pantry/waste-log", { method: "DELETE", token }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["waste-log"] }),
   });
 
   const runAgentsMutation = useMutation({
@@ -811,8 +818,31 @@ export default function App() {
                   >
                     {garbageCamMutation.isPending ? "Scanning waste..." : "Simulate Bin Open"}
                   </button>
+                  {(wasteQuery.data?.waste_logs ?? []).length ? (
+                    <button
+                      type="button"
+                      onClick={() => clearWasteLogMutation.mutate()}
+                      className="rounded-2xl bg-red-50 px-3 py-2.5 text-xs font-bold text-red-600"
+                    >
+                      Clear log
+                    </button>
+                  ) : null}
                 </div>
               </div>
+              {garbageCamMutation.data?.prevention_tip ? (
+                <p className="rounded-2xl bg-white px-4 py-2.5 text-xs font-bold text-amber-900">
+                  {garbageCamMutation.data.prevention_tip}
+                </p>
+              ) : null}
+              {garbageCamMutation.data?.detections?.length ? (
+                <div className="flex flex-wrap gap-2">
+                  {garbageCamMutation.data.detections.map((d) => (
+                    <span key={d.name} className="rounded-full bg-white px-3 py-1 text-xs font-bold text-slate">
+                      {d.name} <span className="text-amber-700">{d.confidence}% conf</span>
+                    </span>
+                  ))}
+                </div>
+              ) : null}
               <div className="grid gap-4 md:grid-cols-[0.42fr_0.58fr]">
                 <div className="relative overflow-hidden rounded-2xl border border-stone-200 bg-slate">
                   <img
@@ -877,6 +907,7 @@ export default function App() {
                     fridgeDoorMutation.mutate(
                       {
                         scenario: fridgeSnapshot,
+                        action: fridgeAction,
                         image_data_url: fridgeSnapshot === "custom" && customFridgeFrame ? customFridgeFrame : null,
                       },
                       { onSettled: () => setTimeout(() => setFridgeDoorOpen(false), 2200) }
@@ -886,28 +917,45 @@ export default function App() {
                   {fridgeDoorMutation.isPending ? "Light ON • Scanning shelves..." : fridgeDoorOpen ? "Door Open • Syncing..." : "Simulate Door Open"}
                 </button>
               </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {[
-                  { id: "produce", label: "Fresh Produce Shelf" },
-                  { id: "indian", label: "Indian Prep Shelf" },
-                  { id: "mealprep", label: "Meal-Prep & Leftovers" },
-                ].map((opt) => (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {[
+                    { id: "produce", label: "Fresh Produce Shelf" },
+                    { id: "indian", label: "Indian Prep Shelf" },
+                    { id: "mealprep", label: "Meal-Prep & Leftovers" },
+                  ].map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setFridgeSnapshot(opt.id)}
+                      className={`rounded-full px-3 py-1.5 text-xs font-bold transition ${fridgeSnapshot === opt.id ? "bg-moss text-white" : "bg-white text-stone-600 hover:bg-stone-100"}`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
                   <button
-                    key={opt.id}
                     type="button"
-                    onClick={() => setFridgeSnapshot(opt.id)}
-                    className={`rounded-full px-3 py-1.5 text-xs font-bold transition ${fridgeSnapshot === opt.id ? "bg-moss text-white" : "bg-white text-stone-600 hover:bg-stone-100"}`}
+                    onClick={() => fridgeFileInputRef.current?.click()}
+                    className={`rounded-full px-3 py-1.5 text-xs font-bold transition ${fridgeSnapshot === "custom" ? "bg-slate text-white" : "bg-white text-stone-600 hover:bg-stone-100"}`}
                   >
-                    {opt.label}
+                    Upload custom picture
                   </button>
-                ))}
-                <button
-                  type="button"
-                  onClick={() => fridgeFileInputRef.current?.click()}
-                  className={`rounded-full px-3 py-1.5 text-xs font-bold transition ${fridgeSnapshot === "custom" ? "bg-slate text-white" : "bg-white text-stone-600 hover:bg-stone-100"}`}
-                >
-                  Upload custom picture
-                </button>
+                </div>
+                <div className="flex items-center gap-1.5 rounded-full bg-white p-1">
+                  {[
+                    { id: "restock", label: "Restock (+)" },
+                    { id: "consume", label: "Take Out (-)" },
+                  ].map((act) => (
+                    <button
+                      key={act.id}
+                      type="button"
+                      onClick={() => setFridgeAction(act.id)}
+                      className={`rounded-full px-3 py-1 text-xs font-extrabold transition ${fridgeAction === act.id ? "bg-slate text-white" : "text-stone-600"}`}
+                    >
+                      {act.label}
+                    </button>
+                  ))}
+                </div>
                 <input
                   ref={fridgeFileInputRef}
                   className="hidden"
@@ -978,18 +1026,23 @@ export default function App() {
                     {fridgeEventLog.map((ev) => (
                       <div key={ev.event_id} className="rounded-xl bg-fern px-3 py-2 text-xs">
                         <p className="font-bold text-slate">{ev.trigger}</p>
-                        <p className="mt-0.5 text-stone-600">
-                          Added: {ev.added_items.length ? ev.added_items.join(", ") : "None"} • Updated: {ev.updated_items.length ? ev.updated_items.join(", ") : "None"}
-                        </p>
-                        {ev.door_sauces_detected?.length ? (
-                          <p className="mt-0.5 font-semibold text-moss">
-                            Side-door sauces: {ev.door_sauces_detected.join(", ")}
+                        {ev.action === "consume" ? (
+                          <p className="mt-0.5 text-stone-600">
+                            Consumed: {ev.consumed_items?.length ? ev.consumed_items.join(", ") : "None"} • Auto-added to Cart (empty): {ev.auto_cart_added?.length ? ev.auto_cart_added.join(", ") : "None"}
                           </p>
-                        ) : null}
-                        {ev.freezer_items_detected?.length ? (
-                          <p className="mt-0.5 font-semibold text-slate">
-                            Deep freezer: {ev.freezer_items_detected.join(", ")}
+                        ) : (
+                          <p className="mt-0.5 text-stone-600">
+                            Added: {ev.added_items.length ? ev.added_items.join(", ") : "None"} • Updated: {ev.updated_items.length ? ev.updated_items.join(", ") : "None"}
                           </p>
+                        )}
+                        {ev.detections?.length ? (
+                          <div className="mt-1.5 flex flex-wrap gap-1">
+                            {ev.detections.slice(0, 6).map((d) => (
+                              <span key={`${d.zone}-${d.name}`} className="rounded-full bg-white px-2 py-0.5 text-[10px] font-bold text-slate">
+                                {d.name} ({d.confidence}% • {d.zone})
+                              </span>
+                            ))}
+                          </div>
                         ) : null}
                       </div>
                     ))}

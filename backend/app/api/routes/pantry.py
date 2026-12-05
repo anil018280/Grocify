@@ -6,6 +6,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, get_db
+from app.models.cart import CartItem
 from app.models.pantry import PantryItem
 from app.models.user import User
 from app.models.waste_log import WasteLog
@@ -97,7 +98,8 @@ def get_barcode_product(code: str, current_user: User = Depends(get_current_user
 
 class FridgeDoorEventRequest(BaseModel):
     image_data_url: str | None = None
-    scenario: str = "restock"
+    scenario: str = "produce"
+    action: str = "restock"
 
 
 @router.post("/fridge-door-event")
@@ -106,26 +108,45 @@ def simulate_fridge_door_event(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict:
-    """Simulate a 3-camera fridge-door-open trigger (main shelf + side-door sauces + deep freezer)."""
+    """Simulate a 3-camera fridge-door-open trigger (restock or consume + auto-cart)."""
     shelf_scan = scan_pantry_photo(payload.image_data_url or "", scan_type="pantry", scenario=payload.scenario)
     door_scan = scan_pantry_photo("", scan_type="pantry", scenario="door_sauces")
     freezer_scan = scan_pantry_photo("", scan_type="pantry", scenario="deep_freezer")
 
     existing_items = db.scalars(select(PantryItem).where(PantryItem.user_id == current_user.id)).all()
     by_name = {item.name.lower(): item for item in existing_items}
+    cart_names = {c.name.lower() for c in db.scalars(select(CartItem).where(CartItem.user_id == current_user.id)).all()}
 
     added: list[str] = []
     updated: list[str] = []
+    consumed: list[str] = []
+    auto_cart_added: list[str] = []
     door_sauces_detected: list[str] = []
     freezer_items_detected: list[str] = []
+    detections: list[dict] = []
 
-    def _upsert(detected, zone: str = "shelf") -> None:
+    def _process(detected, zone: str = "shelf", conf: int = 96) -> None:
         key = detected.name.strip().lower()
         match = by_name.get(key)
+        zone_label = "Side Door" if zone == "door" else "Deep Freezer" if zone == "freezer" else "Main Shelf"
+        detections.append({"name": detected.name, "zone": zone_label, "confidence": conf, "days_left": detected.days_left})
         if zone == "door":
             door_sauces_detected.append(detected.name)
         elif zone == "freezer":
             freezer_items_detected.append(detected.name)
+
+        if payload.action == "consume":
+            if match:
+                match.quantity = round(float(match.quantity) - 1.0, 2)
+                consumed.append(match.name)
+                if match.quantity <= 0:
+                    db.delete(match)
+                    if key not in cart_names:
+                        db.add(CartItem(user_id=current_user.id, name=detected.name, quantity=1, price=max(1.0, float(detected.price))))
+                        cart_names.add(key)
+                        auto_cart_added.append(detected.name)
+            return
+
         if match:
             match.quantity = round(float(match.quantity) + 1.0, 2)
             match.days_left = min(int(match.days_left), max(0, int(detected.days_left)))
@@ -146,26 +167,36 @@ def simulate_fridge_door_event(
             by_name[key] = new_item
             added.append(detected.name)
 
-    for item in shelf_scan.items:
-        _upsert(item, zone="shelf")
-    for item in door_scan.items:
-        _upsert(item, zone="door")
-    for item in freezer_scan.items:
-        _upsert(item, zone="freezer")
+    for idx, item in enumerate(shelf_scan.items):
+        _process(item, zone="shelf", conf=max(89, 98 - idx * 2))
+    for idx, item in enumerate(door_scan.items):
+        _process(item, zone="door", conf=max(87, 95 - idx * 2))
+    for idx, item in enumerate(freezer_scan.items):
+        _process(item, zone="freezer", conf=max(88, 97 - idx * 2))
 
     db.commit()
     blackboard.invalidate(current_user.id, "recommendations")
     refreshed = list_pantry(db=db, current_user=current_user)
 
+    trigger_label = (
+        "Door Opened -> Consume Detected -> Pantry Updated & Empty Items Added to Cart"
+        if payload.action == "consume"
+        else "Door Opened -> Light ON -> Main Shelf + Side-Door Sauces + Deep Freezer Scanned"
+    )
+
     return {
         "event_id": f"fridge-{int(datetime.now(timezone.utc).timestamp())}",
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "trigger": "Door Opened -> Light ON -> Main Shelf + Side-Door Sauces + Deep Freezer Scanned",
+        "action": payload.action,
+        "trigger": trigger_label,
         "summary": f"{shelf_scan.summary} {door_scan.summary} {freezer_scan.summary}",
         "added_items": added,
         "updated_items": updated,
+        "consumed_items": consumed,
+        "auto_cart_added": auto_cart_added,
         "door_sauces_detected": door_sauces_detected,
         "freezer_items_detected": freezer_items_detected,
+        "detections": detections,
         "total_pantry_count": len(refreshed.pantry),
         "pantry": refreshed.pantry,
     }
@@ -196,6 +227,12 @@ def get_waste_log(db: Session = Depends(get_db), current_user: User = Depends(ge
     }
 
 
+@router.delete("/waste-log", status_code=status.HTTP_204_NO_CONTENT)
+def clear_waste_log(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)) -> None:
+    db.execute(delete(WasteLog).where(WasteLog.user_id == current_user.id))
+    db.commit()
+
+
 @router.post("/garbage-camera-event")
 def simulate_garbage_camera_event(
     payload: FridgeDoorEventRequest,
@@ -209,8 +246,9 @@ def simulate_garbage_camera_event(
 
     logged_items: list[str] = []
     deducted_from_pantry: list[str] = []
+    detections: list[dict] = []
 
-    for wasted in waste_scan.items:
+    for idx, wasted in enumerate(waste_scan.items):
         key = wasted.name.strip().lower()
         match = by_name.get(key)
         est_val = round(float(wasted.price), 2)
@@ -228,10 +266,11 @@ def simulate_garbage_camera_event(
                 unit=wasted.unit or "pcs",
                 estimated_value=est_val,
                 co2_kg=co2,
-                reason="Detected in Trash / Compost Bin",
+                reason="Compost / Spoiled (Bin Cam)",
             )
         )
         logged_items.append(wasted.name)
+        detections.append({"name": wasted.name, "confidence": max(88, 97 - idx * 3), "value": est_val, "co2_kg": co2})
 
     db.commit()
     blackboard.invalidate(current_user.id, "recommendations")
@@ -241,7 +280,13 @@ def simulate_garbage_camera_event(
         "event_id": f"waste-{int(datetime.now(timezone.utc).timestamp())}",
         "trigger": "Bin Lid Opened -> Waste Cam ON -> Discarded Food Logged & Deducted",
         "summary": waste_scan.summary,
+        "prevention_tip": (
+            f"Tip: Plan a rescue recipe for {logged_items[0]} 2 days earlier to save ~${waste_summary['total_value_lost']:.2f}."
+            if logged_items
+            else ""
+        ),
         "logged_items": logged_items,
         "deducted_from_pantry": deducted_from_pantry,
+        "detections": detections,
         **waste_summary,
     }
